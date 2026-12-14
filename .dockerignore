@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+venv
+.env
+.env.*
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+ansible/ssh/id_*
+backups
+specs
+*.sql.gz

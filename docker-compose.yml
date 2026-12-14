@@ -1,0 +1,239 @@
+# =============================================================================
+# NetPulse-Provisioner — pila ligera de desarrollo local (6 servicios)
+#
+# Presupuesto de RAM (suma de mem_limit): 256+256+96+640+256+128 = 1632 MB (techo).
+#
+# Preparación (una sola vez, desde la raíz del repositorio):
+#   1) cp .env.example .env          -> reemplazar todos los valores change_me_*
+#   2) ssh-keygen -t ed25519 -N "" -C netpulse-ansible -f ansible/ssh/id_ed25519
+#      (el par queda excluido de Git; ver .gitignore)
+#   3) docker compose up -d --build
+#   4) bash scripts/bootstrap_netbox.sh   (cuando netbox esté "healthy")
+#
+# Principio III: ningún secreto vive en este archivo; todo se interpola desde .env.
+# Las variables obligatorias usan ${VAR:?} para fallar rápido si faltan.
+# =============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ---------------------------------------------------------------------------
+  # app-db — PostgreSQL 16 dedicado a usuarios, solicitudes y auditoría
+  # ---------------------------------------------------------------------------
+  app-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?definir POSTGRES_DB en .env}
+      POSTGRES_USER: ${POSTGRES_USER:?definir POSTGRES_USER en .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?definir POSTGRES_PASSWORD en .env}
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=50"]
+    volumes:
+      - app_db_data:/var/lib/postgresql/data
+    networks: [netpulse-net]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # netbox-db — PostgreSQL 16 exclusivo de NetBox
+  # ---------------------------------------------------------------------------
+  netbox-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${NETBOX_DB_NAME:?definir NETBOX_DB_NAME en .env}
+      POSTGRES_USER: ${NETBOX_DB_USER:?definir NETBOX_DB_USER en .env}
+      POSTGRES_PASSWORD: ${NETBOX_DB_PASSWORD:?definir NETBOX_DB_PASSWORD en .env}
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=50"]
+    volumes:
+      - netbox_db_data:/var/lib/postgresql/data
+    networks: [netpulse-net]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # netbox-redis — Redis 7 acotado (sin persistencia; db 0 = tareas, db 1 = caché)
+  # ---------------------------------------------------------------------------
+  netbox-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${NETBOX_REDIS_PASSWORD:?definir NETBOX_REDIS_PASSWORD en .env}
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server --save "" --appendonly no
+        --maxmemory 64mb --maxmemory-policy allkeys-lru
+        --requirepass "$$REDIS_PASSWORD"
+    networks: [netpulse-net]
+    mem_limit: 96m
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # netbox — NetBox v4.1 en modo ligero: 1 worker HTTP, sin housekeeping y SIN
+  # contenedor netbox-worker (RQ): la API IPAM usada (VLAN Groups, available-vlans,
+  # available-prefixes) es síncrona y no depende de colas en segundo plano.
+  # ---------------------------------------------------------------------------
+  netbox:
+    image: netboxcommunity/netbox:v4.1-3.0.2
+    restart: unless-stopped
+    depends_on:
+      netbox-db:
+        condition: service_healthy
+      netbox-redis:
+        condition: service_healthy
+    environment:
+      # Modo ligero
+      WORKERS: "1"
+      GRANIAN_WORKERS: "1"
+      HOUSEKEEPING_INTERVAL: "0"
+      # Base de datos
+      DB_HOST: netbox-db
+      DB_NAME: ${NETBOX_DB_NAME:?definir NETBOX_DB_NAME en .env}
+      DB_USER: ${NETBOX_DB_USER:?definir NETBOX_DB_USER en .env}
+      DB_PASSWORD: ${NETBOX_DB_PASSWORD:?definir NETBOX_DB_PASSWORD en .env}
+      # Redis (una sola instancia, bases lógicas distintas)
+      REDIS_HOST: netbox-redis
+      REDIS_PASSWORD: ${NETBOX_REDIS_PASSWORD:?definir NETBOX_REDIS_PASSWORD en .env}
+      REDIS_DATABASE: "0"
+      REDIS_CACHE_HOST: netbox-redis
+      REDIS_CACHE_PASSWORD: ${NETBOX_REDIS_PASSWORD:?definir NETBOX_REDIS_PASSWORD en .env}
+      REDIS_CACHE_DATABASE: "1"
+      # Aplicación
+      SECRET_KEY: ${NETBOX_SECRET_KEY:?definir NETBOX_SECRET_KEY en .env}
+      ALLOWED_HOSTS: "localhost 127.0.0.1 netbox"
+      # Superusuario y token de API (determinista, tomado de .env)
+      SKIP_SUPERUSER: "false"
+      SUPERUSER_NAME: ${NETBOX_SUPERUSER_NAME:?definir NETBOX_SUPERUSER_NAME en .env}
+      SUPERUSER_EMAIL: ${NETBOX_SUPERUSER_EMAIL:?definir NETBOX_SUPERUSER_EMAIL en .env}
+      SUPERUSER_PASSWORD: ${NETBOX_SUPERUSER_PASSWORD:?definir NETBOX_SUPERUSER_PASSWORD en .env}
+      SUPERUSER_API_TOKEN: ${NETBOX_API_TOKEN:?definir NETBOX_API_TOKEN en .env}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - netbox_media_data:/opt/netbox/netbox/media
+    networks: [netpulse-net]
+    mem_limit: 640m
+    healthcheck:
+      # El primer arranque ejecuta migraciones (varios minutos): start_period amplio.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/login/ > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # backend — FastAPI (+ ansible-runner).
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: netpulse/backend:dev
+    restart: unless-stopped
+    depends_on:
+      app-db:
+        condition: service_healthy
+    environment:
+      # app-db (el backend compone la URL asyncpg a partir de estos campos)
+      POSTGRES_HOST: app-db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?definir POSTGRES_DB en .env}
+      POSTGRES_USER: ${POSTGRES_USER:?definir POSTGRES_USER en .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?definir POSTGRES_PASSWORD en .env}
+      # NetBox (URL interna de la red de Compose)
+      NETBOX_URL: http://netbox:8080
+      NETBOX_API_TOKEN: ${NETBOX_API_TOKEN:?definir NETBOX_API_TOKEN en .env}
+      NETBOX_VLAN_GROUP_SLUG: ${NETBOX_VLAN_GROUP_SLUG:-netpulse-vlans}
+      NETBOX_PARENT_PREFIX: ${NETBOX_PARENT_PREFIX:-10.50.0.0/16}
+      # Seguridad (JWT + usuarios iniciales)
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?definir JWT_SECRET_KEY en .env}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+      SEED_DEVELOPER_USERNAME: ${SEED_DEVELOPER_USERNAME:-dev_alice}
+      SEED_DEVELOPER_PASSWORD: ${SEED_DEVELOPER_PASSWORD:?definir SEED_DEVELOPER_PASSWORD en .env}
+      SEED_ADMIN_USERNAME: ${SEED_ADMIN_USERNAME:-sre_bob}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?definir SEED_ADMIN_PASSWORD en .env}
+      DEFAULT_MAX_ACTIVE_VLANS: ${DEFAULT_MAX_ACTIVE_VLANS:-5}
+      APPROVAL_REQUIRED_ENVIRONMENTS: ${APPROVAL_REQUIRED_ENVIRONMENTS:-}
+      # Ansible / nodo destino
+      TARGET_NODE_HOST: ${TARGET_NODE_HOST:-target-edge-node}
+      TARGET_NODE_USER: ${TARGET_NODE_USER:-netops}
+      ANSIBLE_SSH_KEY_PATH: ${ANSIBLE_SSH_KEY_PATH:-/app/ansible/ssh/id_ed25519}
+      ANSIBLE_TIMEOUT_SECONDS: ${ANSIBLE_TIMEOUT_SECONDS:-120}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # Inventario, playbooks y llaves SSH (solo lectura)
+      - ./ansible:/app/ansible:ro
+    networks: [netpulse-net]
+    mem_limit: 256m
+    # Mínimo privilegio: sin capabilities Linux ni escalada de privilegios.
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # target-edge-node — nodo Linux donde Ansible crea/verifica eth0.<vlan_id>.
+  # Solo NET_ADMIN (nada de `privileged: true`). Sin no-new-privileges: sudo (setuid)
+  # es necesario para que `netops` ejecute únicamente ip/iptables.
+  # La llave PÚBLICA se monta en solo lectura; la privada nunca entra a este contenedor.
+  # ---------------------------------------------------------------------------
+  target-edge-node:
+    build:
+      context: ./target-node
+    image: netpulse/target-edge-node:dev
+    hostname: target-edge-node
+    restart: unless-stopped
+    cap_add: ["NET_ADMIN"]
+    expose:
+      - "22"
+    volumes:
+      - ./ansible/ssh/id_ed25519.pub:/run/netpulse/netops_authorized_key.pub:ro
+    networks: [netpulse-net]
+    mem_limit: 128m
+    logging: *default-logging
+
+networks:
+  netpulse-net:
+    driver: bridge
+
+volumes:
+  app_db_data:
+  netbox_db_data:
+  netbox_media_data:

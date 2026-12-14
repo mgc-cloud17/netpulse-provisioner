@@ -1,0 +1,10 @@
+# Normaliza finales de línea a LF: los scripts Bash, entrypoints y Dockerfiles se
+# ejecutan dentro de contenedores Linux y fallan con CRLF ("bad interpreter").
+* text=auto eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+sudoers-* text eol=lf

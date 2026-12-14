@@ -1,0 +1,55 @@
+# =============================================================================
+# NetPulse-Provisioner — .gitignore
+# Principio III (Constitución v1.0.0): cero secretos en el repositorio.
+# =============================================================================
+
+# --- Secretos y configuración local (documentar siempre en .env.example) -----
+.env
+.env.*
+!.env.example
+
+# --- Llaves SSH de Ansible (se generan localmente, se montan por volumen) ----
+# Cubre id_ed25519 e id_ed25519.pub; se conserva únicamente el marcador .gitkeep
+ansible/ssh/id_*
+ansible/.ssh/
+*.pem
+*.key
+known_hosts
+
+# --- Respaldos de base de datos y datos locales de contenedores --------------
+*.sql
+*.sql.gz
+backups/
+volumes/
+data/
+pgdata/
+
+# --- Artefactos de ansible-runner / Ansible ----------------------------------
+artifacts/
+.ansible/
+*.retry
+
+# --- Python -------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# --- Logs temporales ----------------------------------------------------------
+*.log
+
+# --- Editores y sistema operativo --------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.tmp
+.DS_Store
+Thumbs.db

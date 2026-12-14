@@ -1,0 +1,180 @@
+---
+- name: Deprovision VLAN firewall rules and subinterface idempotently
+  hosts: edge_nodes
+  gather_facts: false
+  become: false
+
+  vars:
+    parent_interface: eth0
+    vlan_interface: "{{ parent_interface }}.{{ vlan_id }}"
+    firewall_comment: "netpulse-vlan-{{ vlan_id }}"
+
+  tasks:
+    - name: Validate required deprovisioning variables
+      ansible.builtin.assert:
+        that:
+          - request_id is defined and (request_id | string | length > 0)
+          - vlan_id is defined and (vlan_id | int >= 100) and (vlan_id | int <= 999)
+          - ip_prefix is defined and (ip_prefix | string | length > 0)
+          - gateway_ip is defined and (gateway_ip | string | length > 0)
+        fail_msg: "Missing or invalid deprovisioning variables for deprovision_vlan.yml"
+
+    - name: Check gateway INPUT firewall rule before removal
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/iptables
+          - -C
+          - INPUT
+          - -i
+          - "{{ vlan_interface }}"
+          - -s
+          - "{{ ip_prefix }}"
+          - -m
+          - comment
+          - --comment
+          - "{{ firewall_comment }}"
+          - -j
+          - ACCEPT
+      register: fw_in_check
+      failed_when: false
+      changed_when: false
+
+    - name: Remove gateway input firewall rule for VLAN
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/iptables
+          - -D
+          - INPUT
+          - -i
+          - "{{ vlan_interface }}"
+          - -s
+          - "{{ ip_prefix }}"
+          - -m
+          - comment
+          - --comment
+          - "{{ firewall_comment }}"
+          - -j
+          - ACCEPT
+      when: fw_in_check.rc == 0
+      changed_when: true
+
+    - name: Check outbound FORWARD firewall rule before removal
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/iptables
+          - -C
+          - FORWARD
+          - -i
+          - "{{ vlan_interface }}"
+          - -s
+          - "{{ ip_prefix }}"
+          - -m
+          - comment
+          - --comment
+          - "{{ firewall_comment }}"
+          - -j
+          - ACCEPT
+      register: fw_fwd_out_check
+      failed_when: false
+      changed_when: false
+
+    - name: Remove outbound FORWARD firewall rule for VLAN
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/iptables
+          - -D
+          - FORWARD
+          - -i
+          - "{{ vlan_interface }}"
+          - -s
+          - "{{ ip_prefix }}"
+          - -m
+          - comment
+          - --comment
+          - "{{ firewall_comment }}"
+          - -j
+          - ACCEPT
+      when: fw_fwd_out_check.rc == 0
+      changed_when: true
+
+    - name: Check established/related FORWARD firewall rule before removal
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/iptables
+          - -C
+          - FORWARD
+          - -i
+          - "{{ vlan_interface }}"
+          - -m
+          - conntrack
+          - --ctstate
+          - ESTABLISHED,RELATED
+          - -m
+          - comment
+          - --comment
+          - "{{ firewall_comment }}"
+          - -j
+          - ACCEPT
+      register: fw_fwd_est_check
+      failed_when: false
+      changed_when: false
+
+    - name: Remove established/related FORWARD firewall rule for VLAN
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/iptables
+          - -D
+          - FORWARD
+          - -i
+          - "{{ vlan_interface }}"
+          - -m
+          - conntrack
+          - --ctstate
+          - ESTABLISHED,RELATED
+          - -m
+          - comment
+          - --comment
+          - "{{ firewall_comment }}"
+          - -j
+          - ACCEPT
+      when: fw_fwd_est_check.rc == 0
+      changed_when: true
+
+    - name: Check whether VLAN subinterface exists before removal
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/ip
+          - link
+          - show
+          - dev
+          - "{{ vlan_interface }}"
+      register: vlan_link_check
+      failed_when: false
+      changed_when: false
+
+    - name: Delete VLAN subinterface when present
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -n
+          - /usr/sbin/ip
+          - link
+          - del
+          - dev
+          - "{{ vlan_interface }}"
+      when: vlan_link_check.rc == 0
+      changed_when: true

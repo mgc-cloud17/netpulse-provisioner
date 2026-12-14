@@ -1,0 +1,13 @@
+# sudoers de mínimo privilegio para la cuenta de automatización `netops`.
+# Solo se permite ejecutar como root los binarios `ip` e `iptables` (sin contraseña).
+# Se listan las rutas de `/usr/sbin`, `/sbin` y `/usr/bin`/`/bin` porque la ubicación
+# de `ip` varía entre distribuciones/versiones (merged-/usr); las rutas inexistentes
+# son inocuas. Cualquier otro comando vía sudo (sh, python3, etc.) queda DENEGADO.
+#
+# Nota de diseño: la capability NET_ADMIN del contenedor (y no un shell root) es lo
+# que habilita las operaciones de red; sin CAP_SYS_ADMIN, subcomandos como
+# `ip netns exec` no pueden usarse para obtener una shell privilegiada.
+Defaults:netops !requiretty, env_reset, secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+
+netops ALL=(root) NOPASSWD: /usr/sbin/ip, /sbin/ip, /usr/bin/ip, /bin/ip, \
+                            /usr/sbin/iptables, /sbin/iptables

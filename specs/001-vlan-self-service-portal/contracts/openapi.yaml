@@ -1,0 +1,750 @@
+openapi: 3.1.0
+info:
+  title: NetPulse-Provisioner API
+  version: 1.0.0
+  description: >
+    API REST para el portal self-service de aprovisionamiento y desaprovisionamiento
+    idempotente de VLANs (100-999) y subredes (/24, /26 dentro de 10.50.0.0/16) con
+    autenticación JWT (PyJWT), RBAC estricto (developer vs sre_admin), trazabilidad
+    en PostgreSQL y observabilidad nativa (logs JSON con X-Request-ID y GET /metrics).
+
+servers:
+  - url: http://localhost:8000
+    description: Entorno local contenerizado (Docker Compose)
+
+tags:
+  - name: Auth
+    description: Autenticación y emisión de tokens JWT
+  - name: Requests
+    description: Ciclo de vida de solicitudes de aprovisionamiento y desaprovisionamiento
+  - name: Audit
+    description: Bitácora global inmutable de transiciones de estado (solo sre_admin)
+  - name: Observability
+    description: Salud del servicio y métricas Prometheus
+
+paths:
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Autenticar usuario y emitir token JWT
+      description: >
+        Endpoint público. Valida credenciales contra la tabla `users` y retorna
+        un token JWT firmado con PyJWT incluyendo los claims `sub`, `username` y `role`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Autenticación exitosa
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenResponse"
+        "401":
+          description: Credenciales inválidas o usuario inactivo
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Error de validación de esquema
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/requests:
+    post:
+      tags: [Requests]
+      summary: Crear una nueva solicitud de aprovisionamiento de VLAN y subred
+      description: >
+        Roles permitidos: `developer`, `sre_admin`. Crea una solicitud en estado `PENDING`
+        y dispara el flujo asíncrono (`PENDING -> VALIDATING -> PROVISIONING -> COMPLETED | FAILED`),
+        salvo que la política del entorno requiera aprobación explícita de `sre_admin`.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProvisioningRequest"
+      responses:
+        "202":
+          description: Solicitud aceptada y persistida en estado PENDING
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProvisioningRequestSummary"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "422":
+          description: Parámetros inválidos (p. ej. subnet_size distinto de 24 o 26)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    get:
+      tags: [Requests]
+      summary: Listar solicitudes de aprovisionamiento
+      description: >
+        RBAC estricto: `developer` visualiza únicamente sus propias solicitudes;
+        `sre_admin` visualiza el inventario global con filtros opcionales.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/RequestStatus"
+        - name: tenant
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: requester
+          in: query
+          required: false
+          description: Filtro aplicable solo para `sre_admin`
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Lista paginada de solicitudes
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProvisioningRequestListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/v1/requests/{request_id}:
+    get:
+      tags: [Requests]
+      summary: Consultar detalle completo, transiciones y logs de una solicitud
+      description: >
+        RBAC estricto: `developer` solo puede consultar sus propias solicitudes
+        (responde 403 si pertenece a otro usuario); `sre_admin` tiene acceso global.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RequestIdParam"
+      responses:
+        "200":
+          description: Detalle completo de la solicitud, auditoría y salida de Ansible
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProvisioningRequestDetail"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/requests/{request_id}/approve:
+    post:
+      tags: [Requests]
+      summary: Aprobar y disparar ejecución de una solicitud retenida en PENDING
+      description: >
+        Exclusivo para `sre_admin` (403 para `developer`). Registra la aprobación del
+        administrador en auditoría y avanza la solicitud hacia `VALIDATING -> PROVISIONING`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RequestIdParam"
+      responses:
+        "202":
+          description: Solicitud aprobada y en ejecución
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProvisioningRequestSummary"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/InvalidTransitionError"
+
+  /api/v1/requests/{request_id}/deprovision:
+    post:
+      tags: [Requests]
+      summary: Desaprovisionar de forma controlada una VLAN activa
+      description: >
+        Exclusivo para `sre_admin` (403 para `developer`). Solo permitido si el estado actual
+        es `COMPLETED` (o `FAILED` proveniente de un intento previo de `DEPROVISIONING`).
+        Ejecuta `deprovision_vlan.yml` en `target-edge-node` y libera prefijo y VLAN en NetBox.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RequestIdParam"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeprovisionActionRequest"
+      responses:
+        "202":
+          description: Desaprovisionamiento iniciado (estado DEPROVISIONING)
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProvisioningRequestSummary"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/InvalidTransitionError"
+
+  /api/v1/audit:
+    get:
+      tags: [Audit]
+      summary: Consultar auditoría global de transiciones de estado
+      description: >
+        Exclusivo para `sre_admin` (403 para `developer`). Retorna el registro inmutable
+        de transiciones de estado con actor, recursos asignados y marcas de tiempo UTC.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: request_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: actor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: from_state
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/RequestStatus"
+        - name: to_state
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/RequestStatus"
+        - name: from_utc
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: to_utc
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Registro global paginado de transiciones
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/health:
+    get:
+      tags: [Observability]
+      summary: Verificar salud del backend, PostgreSQL (app-db) y NetBox
+      description: Endpoint público utilizado por Docker healthcheck y `/scripts/healthcheck.sh`.
+      responses:
+        "200":
+          description: Servicio y dependencias saludables
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: Alguna dependencia crítica no está disponible
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /metrics:
+    get:
+      tags: [Observability]
+      summary: Exponer métricas Prometheus del servicio
+      description: >
+        Endpoint público para recolección Prometheus (`prometheus-client`). Expone como mínimo:
+        `netpulse_provisioning_duration_seconds` (Histogram),
+        `netpulse_requests_total` (Counter con labels `status`, `role`) y
+        `netpulse_iac_failures_total` (Counter con labels `playbook`, `reason`).
+      responses:
+        "200":
+          description: Métricas en formato texto Prometheus
+          content:
+            text/plain; version=0.0.4:
+              schema:
+                type: string
+                example: |
+                  # HELP netpulse_requests_total Total de solicitudes procesadas por estado y rol
+                  # TYPE netpulse_requests_total counter
+                  netpulse_requests_total{role="developer",status="COMPLETED"} 3.0
+                  # HELP netpulse_provisioning_duration_seconds Latencia de aprovisionamiento en segundos
+                  # TYPE netpulse_provisioning_duration_seconds histogram
+                  netpulse_provisioning_duration_seconds_count 3.0
+                  # HELP netpulse_iac_failures_total Fallos de ejecución IaC por playbook y causa
+                  # TYPE netpulse_iac_failures_total counter
+                  netpulse_iac_failures_total{playbook="provision_vlan.yml",reason="nonzero_rc"} 0.0
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  headers:
+    XRequestID:
+      description: Identificador único de correlación de la petición
+      schema:
+        type: string
+        format: uuid
+
+  parameters:
+    RequestIdParam:
+      name: request_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    UnauthorizedError:
+      description: Token JWT ausente, inválido o expirado
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ForbiddenError:
+      description: El rol autenticado no tiene permisos para este recurso o acción
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFoundError:
+      description: Recurso no encontrado
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InvalidTransitionError:
+      description: Transición de estado inválida respecto a la máquina de estados
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/XRequestID"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    Role:
+      type: string
+      enum: [developer, sre_admin]
+
+    Environment:
+      type: string
+      enum: [dev, staging, qa, prod]
+
+    SubnetSize:
+      type: integer
+      enum: [24, 26]
+
+    RequestStatus:
+      type: string
+      enum:
+        - PENDING
+        - VALIDATING
+        - PROVISIONING
+        - COMPLETED
+        - FAILED
+        - DEPROVISIONING
+        - DEPROVISIONED
+
+    RollbackStatus:
+      type: string
+      enum: [NOT_NEEDED, COMPLETED, ROLLBACK_FAILED]
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 1
+          maxLength: 64
+        password:
+          type: string
+          minLength: 1
+          format: password
+
+    UserProfile:
+      type: object
+      required: [id, username, role, max_active_vlans]
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+        max_active_vlans:
+          type: integer
+
+    TokenResponse:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          enum: [bearer]
+        expires_in:
+          type: integer
+          description: Tiempo de expiración en segundos
+        user:
+          $ref: "#/components/schemas/UserProfile"
+
+    CreateProvisioningRequest:
+      type: object
+      required: [tenant, environment, description, subnet_size]
+      properties:
+        tenant:
+          type: string
+          minLength: 2
+          maxLength: 64
+          pattern: "^[a-zA-Z0-9_-]+$"
+        environment:
+          $ref: "#/components/schemas/Environment"
+        description:
+          type: string
+          minLength: 3
+          maxLength: 500
+        subnet_size:
+          $ref: "#/components/schemas/SubnetSize"
+
+    DeprovisionActionRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+
+    ProvisioningRequestSummary:
+      type: object
+      required:
+        - request_id
+        - requester_username
+        - tenant
+        - environment
+        - description
+        - subnet_size
+        - status
+        - rollback_status
+        - requires_approval
+        - created_at
+        - updated_at
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        requester_id:
+          type: string
+          format: uuid
+        requester_username:
+          type: string
+        tenant:
+          type: string
+        environment:
+          $ref: "#/components/schemas/Environment"
+        description:
+          type: string
+        subnet_size:
+          $ref: "#/components/schemas/SubnetSize"
+        status:
+          $ref: "#/components/schemas/RequestStatus"
+        vlan_id:
+          type: [integer, "null"]
+        ip_prefix:
+          type: [string, "null"]
+        gateway_ip:
+          type: [string, "null"]
+        rollback_status:
+          $ref: "#/components/schemas/RollbackStatus"
+        error_message:
+          type: [string, "null"]
+        requires_approval:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    StateTransitionAuditItem:
+      type: object
+      required:
+        - id
+        - request_id
+        - to_state
+        - actor_username
+        - actor_role
+        - occurred_at
+      properties:
+        id:
+          type: integer
+        request_id:
+          type: string
+          format: uuid
+        from_state:
+          type: [string, "null"]
+        to_state:
+          $ref: "#/components/schemas/RequestStatus"
+        actor_username:
+          type: string
+        actor_role:
+          type: string
+        vlan_id:
+          type: [integer, "null"]
+        ip_prefix:
+          type: [string, "null"]
+        reason:
+          type: [string, "null"]
+        occurred_at:
+          type: string
+          format: date-time
+
+    ExecutionLogItem:
+      type: object
+      required:
+        - id
+        - operation_type
+        - playbook_name
+        - runner_status
+        - stdout
+        - stderr
+        - started_at
+      properties:
+        id:
+          type: integer
+        operation_type:
+          type: string
+          enum: [provision, deprovision]
+        playbook_name:
+          type: string
+        runner_status:
+          type: string
+        return_code:
+          type: [integer, "null"]
+        stdout:
+          type: string
+        stderr:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: [string, "null"]
+          format: date-time
+        duration_seconds:
+          type: [number, "null"]
+
+    NetworkAllocationItem:
+      type: object
+      required: [vlan_id, edge_interface_name, allocation_status, allocated_at]
+      properties:
+        netbox_vlan_object_id:
+          type: [integer, "null"]
+        netbox_prefix_object_id:
+          type: [integer, "null"]
+        vlan_id:
+          type: integer
+        ip_prefix:
+          type: [string, "null"]
+        gateway_ip:
+          type: [string, "null"]
+        edge_interface_name:
+          type: string
+        allocation_status:
+          type: string
+          enum: [RESERVED, ACTIVE, ROLLED_BACK, RELEASED, ROLLBACK_FAILED]
+        allocated_at:
+          type: string
+          format: date-time
+        released_at:
+          type: [string, "null"]
+          format: date-time
+
+    ProvisioningRequestDetail:
+      allOf:
+        - $ref: "#/components/schemas/ProvisioningRequestSummary"
+        - type: object
+          required: [transitions, execution_logs]
+          properties:
+            allocation:
+              oneOf:
+                - $ref: "#/components/schemas/NetworkAllocationItem"
+                - type: "null"
+            transitions:
+              type: array
+              items:
+                $ref: "#/components/schemas/StateTransitionAuditItem"
+            execution_logs:
+              type: array
+              items:
+                $ref: "#/components/schemas/ExecutionLogItem"
+
+    ProvisioningRequestListResponse:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProvisioningRequestSummary"
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+
+    AuditListResponse:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/StateTransitionAuditItem"
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+
+    HealthResponse:
+      type: object
+      required: [status, app_db, netbox, timestamp_utc]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        app_db:
+          type: string
+          enum: [ok, unavailable]
+        netbox:
+          type: string
+          enum: [ok, unavailable]
+        timestamp_utc:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required: [detail, request_id]
+      properties:
+        detail:
+          type: string
+        code:
+          type: string
+        request_id:
+          type: string
+          format: uuid
