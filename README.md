@@ -1,5 +1,15 @@
 # NetPulse-Provisioner — Self-Service Network Provisioning & IaC Portal
 
+![Python 3.12](https://img.shields.io/badge/PYTHON_3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![FastAPI Async](https://img.shields.io/badge/FASTAPI_ASYNC-009688?style=for-the-badge&logo=fastapi&logoColor=white)
+![PostgreSQL 16](https://img.shields.io/badge/POSTGRESQL_16-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
+![NetBox v4.1 IPAM](https://img.shields.io/badge/NETBOX_V4.1_IPAM-00A8E8?style=for-the-badge&logo=netbox&logoColor=white)
+![Ansible IaC](https://img.shields.io/badge/ANSIBLE_IAC-EE0000?style=for-the-badge&logo=ansible&logoColor=white)
+![Zero-Trust RBAC + JWT](https://img.shields.io/badge/ZERO--TRUST_RBAC_%2B_JWT-7C3AED?style=for-the-badge&logo=jsonwebtokens&logoColor=white)
+![Prometheus Metrics](https://img.shields.io/badge/PROMETHEUS_METRICS-E6522C?style=for-the-badge&logo=prometheus&logoColor=white)
+![Docker Compose 6 Services](https://img.shields.io/badge/DOCKER_COMPOSE_%286_SERVICES%29-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![Pytest 22/22 Passing](https://img.shields.io/badge/PYTEST_22%2F22_PASSING-10B981?style=for-the-badge&logo=pytest&logoColor=white)
+
 **NetPulse-Provisioner** is a containerized, Zero-Trust self-service platform for automated L2/L3 network segment provisioning (**VLANs `100–999`** and **`/24` or `/26` IPv4 subnets** inside `10.50.0.0/16`) backed by **NetBox v4.1** as the IPAM Source of Truth, **FastAPI + PostgreSQL 16** for an audited state machine, and idempotent **Ansible** playbooks executed via `ansible-runner` against a least-privilege Linux edge node (`target-edge-node`).
 
 ---
